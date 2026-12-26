@@ -26,7 +26,9 @@ python scripts/bb_preflight.py --window <窗口ID>         # 顺带测该窗口�
 python scripts/bb_preflight.py --proxy "<代理URL>"       # 测指定代理
 ```
 
-退出码：`0=READY` 可继续 / `1=NEED_SETUP` 先修 WARN/FAIL / `2=BLOCKED` **拿不到可用代理，必须停下问用户**。
+退出码：`0=READY` 可继续 / `1=NEED_SETUP` 先修 FAIL 或关键 WARN / `2=BLOCKED` **拿不到可用代理，必须停下问用户**。
+
+「关键 WARN」= `出口性质`（疑似机房 IP）与 `Chrome 内核`（内核未就绪）—— 这两项能跑但结论不可信，所以不给 READY。其余 WARN（如缺 playwright）不阻止 READY。
 
 ### 代理 URL 从哪来（按顺序试）
 
@@ -76,16 +78,20 @@ python scripts/bb_preflight.py --proxy "<代理URL>"       # 测指定代理
 
 ```
 scripts/
+  bb_common.py     公共模块（API 调用/代理解析/出口探测/地区参数表）—— 其它脚本都依赖它
   bb_preflight.py  环境预检（依赖/BitBrowser/内核/代理连通性+出口性质），★ 别的机器上先跑这个
   bb_core.py       内核修复（下载/解压/布局/登记数据库）★ 新装 BitBrowser 必跑
-  bb_env.py        窗口管理（check/list/create/update/probe/detect）
-  bb_audit.py      7 项指纹与 IP 审计（Playwright CDP 接管，出 PASS/FAIL 报告）
+  bb_env.py        窗口管理（check/list/create/lock/update/probe/detect）
+  bb_audit.py      7 项指纹与 IP 一致性审计（Playwright CDP 接管，出 PASS/FAIL 报告）
   bb_ip_purity.py  IP 纯净度画像（ASN/类型/风险分/DNSBL/出口稳定性）
   bb_font_test.py  字体伪装有效性对照测试
-  ur_bitbrowser.py 简版代理→窗口脚本（probe / apply / list / check）
+  ur_bitbrowser.py 简版代理→窗口脚本（probe / apply / list / check，不写指纹）
 ```
 
 Python 依赖：`pip install playwright py7zr`（Playwright 只用 `connect_over_cdp`，**不需要**下载浏览器内核）
+
+其它依赖：**curl**（出口探测统一走 curl，对 https/socks5 行为一致；Windows 10+ 自带）。
+`bb_core.py fetch` 会优先找 aria2c（`ARIA2C` 环境变量 → PATH → 常见安装位置），找不到则自动回退流式下载。
 
 ---
 
@@ -131,10 +137,13 @@ Start-Process explorer.exe -ArgumentList '"C:\Users\<用户>\AppData\Local\Progr
 
 ```bash
 python scripts/bb_core.py status          # 诊断，有 FAIL 就往下走
-python scripts/bb_core.py fetch 148       # 下载+解压+布局+登记，一步到位
+python scripts/bb_core.py fetch 148       # 下载+解压+布局+登记，一步到位（自动在线探测可用 patch 号）
+python scripts/bb_core.py fetch 148 win148.26.12   # 指定版本，跳过探测
 python scripts/bb_core.py layout          # 只修目录层级
 python scripts/bb_core.py register 148 148.0.7778.289   # 只登记数据库
 ```
+
+> `fetch` **不再依赖写死的 patch 号**：它会从当前月份往回做 24 个月的 HEAD 探测，命中哪个就下哪个（实测 148 当前可用包是 `win148.26.12.7z`，138 MB）。想跳过探测就直接给第二个参数。
 
 **改完必须完全退出 BitBrowser 再启动**，否则内存里的旧判定不刷新。
 
@@ -158,76 +167,87 @@ python scripts/bb_preflight.py --proxy "<代理URL>"
 ### 第 3 步：建窗口并绑定代理
 
 ```bash
-python scripts/bb_env.py create --name "UR-Residential-ES" \
+python scripts/bb_env.py create \
+    --name "UR-Residential-ES" \
     --proxy "https://<令牌>.by-us-fmt-5-edge-4.bringyour.com:7125" \
-    --core 148
+    --core 148 \
+    --profile nvidia-3050 \
+    --region ES
 ```
 
-底层调用 `/browser/add`，关键字段：
+参数说明：
+
+| 参数 | 作用 | 不给会怎样 |
+|---|---|---|
+| `--proxy` | 代理 URL | 必填 |
+| `--core` | 内核主版本号（如 `148`） | 用客户端默认内核 |
+| `--profile` | 设备指纹模板：`nvidia-3050` / `intel-iris` / `amd-6600` | 默认 `nvidia-3050` |
+| `--region` | 地区：`ES` `US-EAST` `US-WEST` `GB` `DE` `FR` `JP` `SG` | **按出口 IP 自动推断**；推不出就只建窗不锁时区 |
+| `--force` | 出口验证失败时仍建窗 | 默认中止（返回码 2） |
+
+底层调用 **`POST /browser/add`**（不是 `/browser/update`！），关键字段：
 
 ```json
 {
   "proxyMethod": 2,
   "proxyType": "https",
   "host": "...", "port": 7125,
-  "browserFingerPrint": {},
-  "isIpCreateTimeZone": true,
-  "isIpCreateLanguage": true,
-  "isIpCreateWebRTC": 1,
-  "isIpCreateCanvas": 1,
-  "isIpCreateWebGL": 1,
-  "isIpCreateAudio": 1,
-  "isIpCreateFont": 1
+  "coreVersion": "148",
+  "browserFingerPrint": {
+    "webRTC": "3",
+    "fontType": "1",
+    "hardwareConcurrency": 8,
+    "deviceMemory": 8,
+    "totalDiskSpace": 476943,
+    "webGLManufacturer": "Google Inc. (NVIDIA)",
+    "webGLRender": "ANGLE (NVIDIA, NVIDIA GeForce RTX 3050 Ti Laptop GPU ...)",
+    "webgpu": {"vendor": "nvidia", "architecture": "ampere"},
+    "resolution": "1920 x 1080"
+  }
 }
 ```
 
-`browserFingerPrint: {}` 传空对象即由服务端随机生成一套自洽指纹。
+> ⚠️ **`browserFingerPrint: {}` 传空对象不会「由服务端随机生成一套自洽指纹」**，那是个错误认知，会导致建出裸窗口。必须显式给一套自洽的设备参数 —— `bb_env.py` 的 `DEVICE_PROFILES` 已经内置三套匹配好的组合。
 
 ### 第 4 步：锁定地区指纹（关键，否则时区对不上）
 
 `isIpCreateTimeZone: true` 看起来省事，但它依赖打开瞬间的 IP 探测结果，**实测经常来不及，浏览器仍用本机时区**。
 
-必须显式锁定。用 `/browser/update/partial`：
+必须显式锁定。**用 `lock` 子命令，不要手写 `python -c` 拼 JSON**（引号/缩进极易出错，且没有回读校验）：
 
 ```bash
-python -c "
-import json,urllib.request
-op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-body = json.dumps({
-  'ids': ['<窗口ID>'],
-  'browserFingerPrint': {
-    'isIpCreateTimeZone': False,
-    'timeZone': 'Europe/Madrid',
-    'timeZoneOffset': -60,
-    'isIpCreateLanguage': False,
-    'languages': 'es-ES,es,en',
-    'isIpCreateDisplayLanguage': False,
-    'displayLanguages': 'es-ES',
-    'webRTC': '3',
-    'fontType': '1'
-  }
-}).encode()
-r = op.open(urllib.request.Request('http://127.0.0.1:54345/browser/update/partial',
-    data=body, headers={'Content-Type': 'application/json'}), timeout=60)
-print(r.read().decode()[:200])
-"
+python scripts/bb_env.py lock --id <窗口ID> --region ES
+python scripts/bb_env.py lock --id <窗口ID>              # 不指定地区：按该窗口代理的出口自动推断
+python scripts/bb_env.py lock --id <窗口ID> --region ES --winter   # 强制用冬令时偏移
 ```
+
+它做三件事：
+
+1. 拼出该地区的 `timeZone` / `timeZoneOffset` / `languages` / `displayLanguages`
+2. 连同 `webRTC: "3"`、`fontType: "1"` 一起 `POST /browser/update/partial`
+3. **回读校验**：把接口返回 success 后重新拉 `/browser/detail`，逐字段核对是否真的写进去了
 
 > ⚠️ **接口选择非常重要**
 > - `/browser/update`（全量）：`browserFingerPrint` 里的改动**会被静默丢弃**，回弹成原值。它还要求 `proxyMethod` 等全量字段，否则报「请传入 proxyMethod」。
 > - `/browser/update/partial`：参数是 `{ids: [...], ...}`，**只有这个能真正写入指纹字段**。
 > - `/browser/proxy/update`：只改代理，不动指纹。
+> - `/browser/add`：**新建**窗口，设备级字段只能在这一步写。
 
-常用地区对照：
+常用地区对照（`bb_common.REGIONS` 里已内置，可直接 `--region` 取用）：
 
-| 地区 | timeZone | timeZoneOffset（夏令时） | languages |
+| `--region` | timeZone | 偏移（夏令/冬令） | languages |
 |---|---|---|---|
-| 西班牙 | `Europe/Madrid` | `-120`（冬 `-60`） | `es-ES,es,en` |
-| 美国东部 | `America/New_York` | `240`（冬 `300`） | `en-US,en` |
-| 美国西部 | `America/Los_Angeles` | `420`（冬 `480`） | `en-US,en` |
-| 英国 | `Europe/London` | `-60` | `en-GB,en` |
+| `ES` | `Europe/Madrid` | `-120` / `-60` | `es-ES,es,en` |
+| `US-EAST` | `America/New_York` | `240` / `300` | `en-US,en` |
+| `US-WEST` | `America/Los_Angeles` | `420` / `480` | `en-US,en` |
+| `GB` | `Europe/London` | `-60` / `0` | `en-GB,en` |
+| `DE` | `Europe/Berlin` | `-120` / `-60` | `de-DE,de,en` |
+| `FR` | `Europe/Paris` | `-120` / `-60` | `fr-FR,fr,en` |
+| `JP` | `Asia/Tokyo` | `-540` | `ja-JP,ja,en` |
+| `SG` | `Asia/Singapore` | `-480` | `en-SG,en,zh` |
 
 > `timeZoneOffset` 单位是**分钟**，符号与 `Date.getTimezoneOffset()` 一致（UTC+1 写作 `-60`）。
+> 脚本默认按「4–10 月为夏令时」粗判；需要精确控制就加 `--winter`。
 
 #### ⚠️ webRTC 必须设 3，默认 1 会泄露真实公网 IP
 
@@ -246,10 +266,20 @@ print(r.read().decode()[:200])
 
 设备级字段（`computerName` / `macAddr` / `hardwareConcurrency` / `deviceMemory` / `totalDiskSpace` / `webGL*` / `webgpu` / `webglparameterscode`）：
 
-- ✅ 能伪装，且**建窗时指定才生效**：`POST /browser/add`，`browserFingerPrint` 里带上即可（`/browser/add` 用 `{...默认值, ...你传的}` 合并）
+- ✅ 能伪装，且**建窗时指定才生效**：`POST /browser/add`，`browserFingerPrint` 里带上即可
 - ❌ **事后改不动**：`/browser/update/partial` 只白名单少数字段（时区/语言/webRTC/fontType/name…），传设备字段返回 `success` 但**静默不写**；`/browser/modify`、`/browser/update` 同样无效
 - ⚠️ `POST /browser/fingerprint/random {browserId}` **会立刻把随机指纹写进该窗口**（不是"只返回样本"），会把已调好的 4核/8G/3050Ti 换成 28核/4G/RX6700XT 这种**自相矛盾的组合** → 别乱调，要随机就重新建窗
-- 建窗时给一套**自洽**的设备参数：CPU 核数、内存、显卡、显存、磁盘容量要互相匹配（如 8核/8G/RTX 3050 Ti Laptop/500GB）
+- 建窗时给一套**自洽**的设备参数：CPU 核数、内存、显卡、显存、磁盘容量要互相匹配
+
+`bb_env.py` 内置三套已验证自洽的组合，用 `--profile` 选：
+
+| `--profile` | CPU/内存/磁盘 | 显卡 |
+|---|---|---|
+| `nvidia-3050`（默认） | 8 核 / 8 GB / 476 GB | RTX 3050 Ti Laptop（ANGLE NVIDIA） |
+| `intel-iris` | 8 核 / 16 GB / 476 GB | Iris Xe Graphics（ANGLE Intel） |
+| `amd-6600` | 12 核 / 16 GB / 953 GB | RX 6600（ANGLE AMD） |
+
+> 真机 `totalDiskSpace` 实测值约 `4256555008`（约 406 GB），单位是字节；模板里填的 476943 是 MB 量级口径，若某版本校验单位不同，以 `bb_audit.py` 采集到的值为准再调整。
 
 ### 第 4.6 步：IP 纯净度画像
 
@@ -257,9 +287,13 @@ print(r.read().decode()[:200])
 python scripts/bb_ip_purity.py "127.0.0.1:<CDP端口>"
 ```
 
-在浏览器窗口内发起，确保走同一条代理出口。看四项：归属/ASN（是否住宅 ISP）、类型标记（hosting/proxy）、风险评分（scamalytics / proxycheck / ipapi.is）、DNSBL。
+在浏览器窗口内发起，确保走同一条代理出口。看四项：归属/ASN（是否住宅 ISP）、类型标记（hosting/proxy）、风险评分（proxycheck / ipapi.is）、DNSBL。
 
-实测参考（URnetwork 免费档西班牙出口 `2.139.240.72`）：AS3352 Telefonica 家宽、Scamalytics 欺诈分 1/100、`Residential Proxy = Yes`（被识别为住宅代理池 IP，这是住宅代理的共性）、Spamhaus 命中 127.0.0.3 属 PBL（家宽动态段，正常）。
+> 全部走 **HTTPS** 接口。旧版用 `http://ip-api.com`（明文），响应可能被出口侧或本地运营商篡改，已移除。
+> Spamhaus 命中 `127.0.0.3`/`127.0.0.4` 属 PBL（家宽动态段），脚本会标注「正常」，不算污点。
+> ipapi.is 未鉴权调用返回**精简版**（无 `is_datacenter` 等判定字段），脚本会明确提示「字段不可用」而不是报假结论。
+
+实测参考（URnetwork 免费档西班牙出口 `2.139.240.72`）：AS3352 Telefonica 家宽、proxycheck 风险分 1/100、`is_proxy = true`（被识别为住宅代理池 IP，这是住宅代理的共性）、Spamhaus 命中 127.0.0.3 属 PBL（家宽动态段，正常）。
 
 ### 第 5 步：审计（必做）
 
@@ -267,17 +301,27 @@ python scripts/bb_ip_purity.py "127.0.0.1:<CDP端口>"
 python scripts/bb_audit.py "127.0.0.1:<CDP端口>"
 ```
 
-CDP 端口从 `/browser/open` 返回的 `data.http` 里取。脚本用 **Playwright `connect_over_cdp`** 接管窗口，绕开原生 WebSocket 的 403 origin 限制。
+CDP 端口从 `/browser/open` 返回的 `data.http` 里取（**用 `http` 不要用 `ws`**）。脚本用 **Playwright `connect_over_cdp`** 接管窗口，绕开原生 WebSocket 的 403 origin 限制，并复用窗口**已有的** context（新建 context 会得到不同指纹，结论失真）。
 
-输出 7 项 PASS/FAIL：
+```bash
+python scripts/bb_env.py detect --id <窗口ID>        # 顺便打印 CDP 端点和下一步命令
+```
 
-1. 出口 IP 非本地 IP
-2. WebRTC 无额外公网 IP 泄露
-3. 时区与 IP 归属一致 ← **最容易 FAIL 的一项**
-4. Canvas 已伪装
-5. WebGL 已伪装
-6. Audio 指纹存在
-7. `navigator.webdriver` 为假
+输出 7 项 PASS/FAIL，**每项都是实质比对，不是「有值就算过」**：
+
+| # | 检查项 | 判定口径 |
+|---|---|---|
+| 1 | 出口 IP 非本机真实 IP | 与本机**直连**出口 IP 比对，相同则 FAIL（代理没生效） |
+| 2 | WebRTC 无额外公网 IP 泄露 | candidate 里的公网 IP 只能等于代理出口，多一个就 FAIL；额外 IP 等于本机真实 IP 时额外警告 |
+| 3 | 时区与 IP 归属一致 | `Intl` 时区 == 出口 IP 的 ipinfo 时区 |
+| 4 | Canvas 已伪装 | 与**原生 Chromium 基准**比对，输出必须不同（BitBrowser 噪音每会话固定，「两次渲染不同」是无效判据） |
+| 5 | WebGL 已伪装 | 必须拿得到 `UNMASKED_RENDERER`（拿不到说明伪装层没接管）；显卡名打印出来供人工核对 |
+| 6 | Audio 指纹存在 | 采集成功且值非空 |
+| 7 | `navigator.webdriver` 为假 | — |
+
+拿不到对照数据时记 **SKIP**（不计入分母），不会记成 PASS。
+
+> 第 1 项需要访问 ipinfo，离线/无网环境加 `--no-local` 跳过该项对照（会记 SKIP）。
 
 ### 第 6 步：扩展注入阻断（可选）
 
@@ -297,11 +341,24 @@ CDP 端口从 `/browser/open` 返回的 `data.http` 里取。脚本用 **Playwri
 | bash 启动 GUI | 静默退出，ExitCode 0 | `Start-Process explorer.exe -ArgumentList` |
 | `chrome_versions` 空 | 内核更新失败 | `bb_core.py fetch <ver>` |
 | 内核目录层级 | exe 找不到 | `bb_core.py layout` |
-| `/browser/update` 改指纹 | 字段回弹原值 | 换 `/browser/update/partial` |
-| 时区不跟随 IP | Asia/Shanghai 泄露 | 显式锁 `isIpCreateTimeZone: False` |
+| 写死的内核 patch 号 | `fetch` 下 404（实测 148 实际是 `win148.26.12`） | 已改为在线 HEAD 探测；也可手动给第二个参数 |
+| `/browser/update` 改指纹 | 字段回弹原值 | 换 `/browser/update/partial`（已封装为 `bb_env.py lock`） |
+| `browserFingerPrint: {}` | 建出裸窗口，没有任何伪装 | 必须显式给自洽设备字段（`--profile`） |
+| `--core` 参数不存在 | argparse 报 unrecognized arguments | 已修（旧版文档写了但代码没实现） |
+| `isIpCreateWebRTC: 1` | 静默泄露真实公网 IP | 用 `3`；`create`/`lock` 已默认写 3 |
+| 时区不跟随 IP | Asia/Shanghai 泄露 | `bb_env.py lock --id <ID> --region <地区>` |
 | CDP 403 | `Rejected an incoming WebSocket connection` | 用 Playwright `connect_over_cdp` |
+| 审计误报 PASS | 出口/Canvas/WebGL 三项「有值就算过」 | 已修为实质比对 + 本机 IP 对照 + 原生基准 |
+| 字体测试跑不动 | 硬编码 `C:\Users\Administrator\...` + 缺失的 `sysfonts.json` | 已修：白名单从本机 db.sqlite 读，失败自动降级 |
+| 出口探测卡 40 秒 | urllib 对 https 代理支持差 | 统一改用 curl（`bb_common.probe_proxy`） |
 | `reg.exe` / `cmd /c` | 被安全策略拦截 | 走文件系统 / Python `subprocess` |
 | 字体暴露中文系统 | 出现 `SimSun` `Microsoft YaHei` | `fontType: '1'` 开伪装 |
+| `fontType=1` 了还暴露中文字体 | 审计仍报 `SimSun` `Microsoft YaHei` | 实测存在：`fontType=1` 不等于全量白名单过滤。如实告知用户「中文字体泄漏，与目标地区用户画像不符」，不要声称字体已完全伪装 |
+| 用「两次渲染 hash 不同」判断 Canvas | 同一窗口两次渲染必然相同 → 误报 FAIL | BitBrowser 的 Canvas 噪音是**每会话固定种子**。正确判据：与**原生 Chromium 基准**比对（`bb_audit.py` 已改为子进程采集基准） |
+| 以为 `canvas=0` 就是伪装关闭 | 字段值 0/1 与噪音有无不相关 | 实测两个窗口 `canvas` 分别取 0 和 1，**都注入了噪音**（输出长度 1746 / 1718，均 ≠ 原生 1710）。这个字段不代表开关，别据此改配置 |
+| ipapi.is 说「倾向家宽」 | 其实 `is_datacenter` 是 `null` | 未鉴权调用返回**精简版**（响应含 `docs` 键），没有判定字段。已改为明确提示「字段不可用」 |
+| proxycheck 在页面内 `Failed to fetch` | 该接口不给 CORS 头 | 改为主机侧 curl 直连查询（查的是 IP 归属数据，不是测出口连通性） |
+| `document.fonts.check` 全 True | 名单外字体也被判「可用」 | 该通道在伪装环境下**无判别力**，只作为附注，结论以宽度法为准 |
 | 内核版本与 UA 不一致 | 内核 148 / UA 写 147 | 正常现象，指纹 `version` 独立于内核 |
 
 ## 免费额度现实预期
@@ -314,13 +371,13 @@ CDP 端口从 `/browser/open` 返回的 `data.http` 里取。脚本用 **Playwri
 ## 验收标准
 
 ```
-[PASS] 出口 IP 非中国大陆本地 IP
-[PASS] WebRTC 无额外公网 IP 泄露
+[PASS] 出口 IP 非本机真实 IP          （与直连出口不同）
+[PASS] WebRTC 无额外公网 IP 泄露       （candidate 公网 IP 只有代理出口）
 [PASS] 时区与 IP 归属一致
-[PASS] Canvas 已伪装
-[PASS] WebGL 已伪装
+[PASS] Canvas 已伪装                  （与原生 Chromium 基准不同）
+[PASS] WebGL 已伪装                   （拿得到 unmasked renderer）
 [PASS] Audio 指纹存在
 [PASS] navigator.webdriver 为假
 ```
 
-7/7 才算环境干净。
+7/7 才算环境干净。**任何一项 FAIL 或 SKIP，都不能在交付说明里写「环境已伪装干净」。**
