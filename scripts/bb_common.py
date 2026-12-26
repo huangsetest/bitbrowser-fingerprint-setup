@@ -28,13 +28,27 @@ BB_TOKEN = os.environ.get("BITBROWSER_TOKEN", "")
 
 IPINFO_URL = "https://ipinfo.io/json"
 
-# 判定「机房 / 云厂商」的 ASN 组织名关键词（小写匹配）
+# 判定「机房 / 云厂商」的 ASN 组织名关键词（小写匹配）。
+# ⚠️ 这张表只能覆盖常见名，是「宁可误报也别漏报」的口径：
+#   漏报 = 把机房当住宅放行（结论危险），误报 = 多提示一句（成本很低）。
+#   实测教训：AS8560 IONOS SE 是德国最大主机商之一，早期版本漏了它，
+#   预检会把 IONOS 出口判成「非典型机房 ASN」并给出 READY。
 CLOUD_HINTS = (
+    # 三大云 + 国内云
     "amazon", "aws", "google", "microsoft", "azure", "oracle", "alibaba", "aliyun",
-    "tencent", "digitalocean", "linode", "vultr", "hetzner", "ovh", "contabo",
-    "cloudflare", "fastly", "akamai", "scaleway", "upcloud", "leaseweb", "choopa",
-    "m247", "datacamp", "cdn77", "hosting", "datacenter", "data center", "colocation",
-    "vps", "cloud",
+    "tencent", "huawei cloud", "baidu cloud", "ucloud", "kingsoft cloud",
+    # 海外 VPS / 独立主机商
+    "digitalocean", "linode", "vultr", "hetzner", "ovh", "contabo", "scaleway",
+    "upcloud", "leaseweb", "choopa", "m247", "datacamp", "cdn77", "ionos",
+    "1&1", "strato", "hostinger", "godaddy", "bluehost", "dreamhost", "rackspace",
+    "equinix", "interxion", "colt", "gcore", "servers.com", "psychz", "quadranet",
+    "hostwinds", "kamatera", "cherry servers", "flokinet", "worldstream",
+    "serverius", "netcup", "time4vps", "aeza", "melbicom", "zenlayer",
+    # CDN / 大流量边缘
+    "cloudflare", "fastly", "akamai", "stackpath", "bunny",
+    # 泛化词
+    "hosting", "datacenter", "data center", "colocation", "vps", "cloud",
+    "dedicated", "server farm", "idc",
 )
 
 # 地区 → 指纹参数。offset 单位分钟，符号同 Date.getTimezoneOffset()（UTC+1 => -60）
