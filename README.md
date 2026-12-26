@@ -12,13 +12,14 @@
 | 文件 | 作用 |
 |---|---|
 | `SKILL.md` | 完整操作手册：核心概念 → 6 步标准流程 → 踩坑清单 → 验收标准 |
+| `scripts/bb_common.py` | 公共模块：Local API 调用、代理解析、curl 出口探测、地区参数表 |
 | `scripts/bb_preflight.py` | **换一台机器先跑它**：依赖 / BitBrowser API / 内核 / 代理连通性 / 出口性质，一键出 READY / NEED_SETUP / BLOCKED |
-| `scripts/bb_core.py` | **新装 BitBrowser 必跑**：修内核「内核更新失败」（下载/解压/布局/登记 db.sqlite） |
-| `scripts/bb_env.py` | 窗口管理：check / list / create / update / probe / detect |
-| `scripts/bb_audit.py` | 7 项审计：出口 IP、WebRTC 泄露、时区语言一致性、Canvas、WebGL、Audio、webdriver |
-| `scripts/bb_ip_purity.py` | IP 纯净度画像：ASN 类型、风险分（Scamalytics 等）、DNSBL、出口稳定性 |
-| `scripts/bb_font_test.py` | 字体伪装有效性对照测试（白名单内/外各抽样 8 个字体） |
-| `scripts/ur_bitbrowser.py` | 简版脚本：probe / apply / list / check |
+| `scripts/bb_core.py` | **新装 BitBrowser 必跑**：修内核「内核更新失败」（在线探测版本 → 下载 / 解压 / 布局 / 登记 db.sqlite） |
+| `scripts/bb_env.py` | 窗口管理：check / list / create / **lock** / update / probe / detect |
+| `scripts/bb_audit.py` | 7 项审计：出口 IP 对照本机、WebRTC 泄露、时区语言一致性、Canvas、WebGL、Audio、webdriver |
+| `scripts/bb_ip_purity.py` | IP 纯净度画像：ASN 类型、风险分（proxycheck / ipapi.is）、DNSBL、出口稳定性 |
+| `scripts/bb_font_test.py` | 字体伪装有效性对照测试（白名单从本机 db.sqlite 读取，读不到自动降级） |
+| `scripts/ur_bitbrowser.py` | 简版脚本：probe / apply / list / check（不写指纹，只换代理） |
 
 ## 安装
 
@@ -31,14 +32,15 @@
 └── scripts/
 ```
 
-或直接用 `bitbrowser-fingerprint-setup.zip` 导入。
-
 依赖：
 
 ```bash
 pip install playwright py7zr
 # Playwright 只用 connect_over_cdp，不需要 playwright install chromium
 ```
+
+另外需要 **curl**（Windows 10+ 自带；出口探测统一走 curl，对 https/socks5 行为一致）。
+`bb_core.py fetch` 会优先用 aria2c（`ARIA2C` 环境变量 → PATH → 常见安装位置），找不到则回退流式下载。
 
 ## 换机器 / 别的 Agent 调用前先看
 
@@ -60,21 +62,28 @@ python scripts/bb_preflight.py --proxy "<代理URL>"    # 或 --window <窗口ID
 
 ## 标准流程（摘要，详见 SKILL.md）
 
-1. `python scripts/bb_env.py check` —— 确认 BitBrowser 在跑、Local API `127.0.0.1:54345` 可通
+1. `python scripts/bb_preflight.py --proxy "<url>"` —— 一次查完依赖 / API / 内核 / 代理出口
 2. `python scripts/bb_core.py fetch 148` / `layout` / `register` —— 修复内核（新装机器必做）
 3. 从 `ur.io/app/proxies` 复制 HTTPS 托管代理 URL（令牌在主机名第一段）
-4. `python scripts/bb_env.py create --proxy "<url>" --name "UR-Residential-ES"`
-5. 锁定地区指纹：`/browser/update/partial` 写 timeZone / languages / **webRTC=3** / fontType=1
-6. `python scripts/bb_audit.py "127.0.0.1:<CDP端口>"` + `python scripts/bb_ip_purity.py "127.0.0.1:<CDP端口>"`
+4. `python scripts/bb_env.py create --proxy "<url>" --name "UR-Residential-ES" --core 148 --region ES`
+   —— 走 `POST /browser/add`，带一套自洽设备指纹
+5. `python scripts/bb_env.py lock --id <窗口ID> --region ES` —— 锁时区/语言 + **webRTC=3** + fontType=1，并回读校验
+6. `python scripts/bb_env.py detect --id <窗口ID>` 拿到 CDP 端点，然后
+   `python scripts/bb_audit.py "<CDP端点>"` + `python scripts/bb_ip_purity.py "<CDP端点>"`
 
 ## 关键实测结论（踩坑精华）
 
 - BitBrowser 的 **`webRTC` 默认值 `1` 会泄露真实公网 IP**（STUN srflx 直连出去）；必须设 **`3`**（`disable_non_proxied_udp`），实测 candidate 归零。
-- `/browser/update`（全量）会**静默丢弃** `browserFingerPrint` 改动；只有 `/browser/update/partial` 能写时区/语言/webRTC/fontType。
+- `/browser/update`（全量）会**静默丢弃** `browserFingerPrint` 改动；只有 `/browser/update/partial` 能写时区/语言/webRTC/fontType。**新建窗口必须用 `/browser/add`**。
+- `browserFingerPrint: {}` **不会**自动生成自洽指纹，会建出裸窗口。
 - **设备级字段**（`computerName` / `macAddr` / `hardwareConcurrency` / `deviceMemory` / `totalDiskSpace` / `webGL*` / `webgpu`）**只有建窗 `/browser/add` 时能写入**，建完改不动。
 - `POST /browser/fingerprint/random {browserId}` 会**立刻覆写**该窗口指纹（不是只返回样本），别乱调。
-- CDP WebSocket 403 → 用 Playwright `connect_over_cdp("http://127.0.0.1:<port>")` 接管。
+- CDP WebSocket 403 → 用 Playwright `connect_over_cdp("http://127.0.0.1:<port>")` 接管，并复用窗口已有的 context。
 - BitBrowser 内核「内核更新失败」= `%APPDATA%\BitBrowser\db.sqlite` 的 `chrome_versions` 表为空 + 目录层级错位。
+- 内核 CDN 的 patch 号会过期（实测 148 当前可用包是 `win148.26.12.7z`），`bb_core.py` 已改为在线 HEAD 探测。
+- Canvas 噪音是**每会话固定种子**：同一窗口内两次渲染必然相同，判断是否伪装必须与**原生 Chromium 基准**比对。
+- `browserFingerPrint.canvas` / `webGL` 字段值 0/1 **不代表伪装开关**（实测 0 和 1 都注入了噪音）。
+- ipapi.is 未鉴权调用返回**精简版**（无 `is_datacenter` 等判定字段），不能据此得出「是家宽」的结论。
 - 免费额度：BitBrowser 10 窗口 / 每天打开 50 次 / 每天新建 20 个；URnetwork HTTPS 代理 30 GiB/天（SOCKS5、仅住宅出口需 Pro）。
 
 ## 免责声明

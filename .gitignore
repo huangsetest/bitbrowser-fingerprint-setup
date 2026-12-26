@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+# 技能包由目录直接安装，不要提交打包产物（避免与源码双份维护、装出重复副本）
+bitbrowser-fingerprint-setup.zip
+*.zip
