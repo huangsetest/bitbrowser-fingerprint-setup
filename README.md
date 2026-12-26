@@ -12,6 +12,7 @@
 | 文件 | 作用 |
 |---|---|
 | `SKILL.md` | 完整操作手册：核心概念 → 6 步标准流程 → 踩坑清单 → 验收标准 |
+| `scripts/bb_preflight.py` | **换一台机器先跑它**：依赖 / BitBrowser API / 内核 / 代理连通性 / 出口性质，一键出 READY / NEED_SETUP / BLOCKED |
 | `scripts/bb_core.py` | **新装 BitBrowser 必跑**：修内核「内核更新失败」（下载/解压/布局/登记 db.sqlite） |
 | `scripts/bb_env.py` | 窗口管理：check / list / create / update / probe / detect |
 | `scripts/bb_audit.py` | 7 项审计：出口 IP、WebRTC 泄露、时区语言一致性、Canvas、WebGL、Audio、webdriver |
@@ -38,6 +39,24 @@
 pip install playwright py7zr
 # Playwright 只用 connect_over_cdp，不需要 playwright install chromium
 ```
+
+## 换机器 / 别的 Agent 调用前先看
+
+这套流程依赖两样本机不一定有的东西：**已登录的 BitBrowser 客户端** + **一条可用的住宅代理 URL**。先预检：
+
+```bash
+python scripts/bb_preflight.py --proxy "<代理URL>"    # 或 --window <窗口ID>
+# 退出码 0=READY / 1=NEED_SETUP / 2=BLOCKED
+```
+
+拿不到 URnetwork 代理时（没账号 / 没登录 / 30 GiB 日额度用尽 / 出口是机房 IP）：
+
+- 先按顺序找：用户给的 URL → 已有 BitBrowser 窗口里存的 → 本机 Chrome 已登录的 `ur.io/app/proxies` 页面
+- 都拿不到 → **停下问用户要代理 URL**；不要猜令牌、不代注册、不用公共免费代理、不直连本机网络硬跑
+- 换成其它住宅代理（Bright Data / Oxylabs / IPRoyal / 自建 4G 出口）同样可用；只有机房代理时要在结论里写明「住宅属性不成立」
+- 出口 IP 会漂（实测同一代理出现过 Telefonica `2.139.240.72`、Vodafone `95.63.43.65`，也出现过 Oracle 机房），**每次开窗前都要重测**
+
+详见 `SKILL.md` 的「⚠️ 动手前必读」章节。
 
 ## 标准流程（摘要，详见 SKILL.md）
 

@@ -16,6 +16,52 @@ description: 「指纹浏览器的设置」——把 URnetwork 托管代理（�
 - 验证自己的站点在特定地区的真实呈现
 - 排查「IP 是住宅的，但被风控识别」的问题
 
+## ⚠️ 动手前必读（给调用本 skill 的 Agent）
+
+本 skill 依赖两样**换一台机器不一定有**的东西：① 本机装了 BitBrowser 且已登录、Local API 开着；② 一条可用的**住宅代理 URL**（URnetwork 托管代理，或其它商业/自建代理）。**不要假设一定有，先跑预检**：
+
+```bash
+python scripts/bb_preflight.py                          # 只查本机（依赖 / BitBrowser / 内核）
+python scripts/bb_preflight.py --window <窗口ID>         # 顺带测该窗口里已保存的代理
+python scripts/bb_preflight.py --proxy "<代理URL>"       # 测指定代理
+```
+
+退出码：`0=READY` 可继续 / `1=NEED_SETUP` 先修 WARN/FAIL / `2=BLOCKED` **拿不到可用代理，必须停下问用户**。
+
+### 代理 URL 从哪来（按顺序试）
+
+1. 用户已经给了 URL → 直接用（`--proxy`）
+2. 本机 BitBrowser 里已有窗口存了代理 → `--window <id>` 读出来（`/browser/detail` 的 host/port）
+3. 本机 Chrome 已登录 ur.io → 打开 `https://ur.io/app/proxies`，代理 URL 在页面的 `<title>` / `<meta>` 里（令牌 = 主机名第一段）
+4. 以上都拿不到 → **停在第 2 步，直接问用户要代理 URL**。不要猜令牌、不要注册新账号、不要用公共免费代理
+
+### 拿不到 URnetwork IP 时怎么处理
+
+| 情况 | 现象 | 处理 |
+|---|---|---|
+| 本机没有 URnetwork 账号 / 没登录 | ur.io 跳登录页 | 不代注册、不套用别人的账号；告诉用户「请登录 ur.io 创建一条代理，或把代理 URL 给我」 |
+| 令牌失效 / 免费档 30 GiB 日额度用尽 | 预检 `代理连通性` FAIL（403/407/空响应） | 让用户在 ur.io 重新取 URL，或换一条代理 |
+| 出口是机房 IP（Oracle/AWS/Azure…） | 预检提示「疑似机房/云厂商」 | 免费档**不保证**住宅出口：多测几次看是否漂到家宽；仍是机房就如实告诉用户「住宅属性不成立，伪装效果打折」 |
+| 出口国家/地区不对 | ipinfo 的 country ≠ 目标地区 | **不要**改时区去迁就 IP，也不要谎报地区；换代理或重取 URL |
+| 完全没有代理 | — | **禁止**直连本机网络继续跑（等于暴露真实 IP）；**禁止**用公共免费代理、**禁止**编造代理或 IP |
+
+> 出口 IP 本身会漂（实测同一代理：`2.139.240.72` Telefonica → `95.63.43.65` Vodafone → 也曾出现 Oracle 机房），所以**每次开窗前都要重测**，别拿上一次的结果当结论。
+
+### 用户没有 URnetwork 时的替代方案
+
+指纹伪装/审计部分与代理品牌无关，只要有一条 HTTPS / SOCKS5 代理 URL 就能用：
+
+- 其它住宅代理（Bright Data / Oxylabs / IPRoyal / Smartproxy 等）→ `bb_env.py create --proxy "<url>"`
+- 自建住宅出口（家里宽带 + 4G/5G 卡 + VPS 中转）→ 转成 https 或 socks5 代理
+- 只有机房代理 → 流程能跑，但交付说明里必须写清「IP 类型 = 机房，住宅属性不成立」
+- 一条代理都没有 → 只做本机指纹配置，**不要**输出「环境已伪装干净」的结论
+
+### 输出纪律
+
+- 每步结果用表格回给用户，不要只说「好了」
+- 预检 FAIL / BLOCKED 就**停在那一步**，写清原因 + 可选下一步；不要静默降级、不要编造数据
+- 报告 IP 时写全：IP / ASN / 国家城市 / 是否机房 / 风险分来源
+
 ## 核心概念
 
 | 概念 | 说明 |
@@ -30,6 +76,7 @@ description: 「指纹浏览器的设置」——把 URnetwork 托管代理（�
 
 ```
 scripts/
+  bb_preflight.py  环境预检（依赖/BitBrowser/内核/代理连通性+出口性质），★ 别的机器上先跑这个
   bb_core.py       内核修复（下载/解压/布局/登记数据库）★ 新装 BitBrowser 必跑
   bb_env.py        窗口管理（check/list/create/update/probe/detect）
   bb_audit.py      7 项指纹与 IP 审计（Playwright CDP 接管，出 PASS/FAIL 报告）
@@ -44,13 +91,22 @@ Python 依赖：`pip install playwright py7zr`（Playwright 只用 `connect_over
 
 ## 标准流程
 
-### 第 0 步：检查 BitBrowser 状态
+### 第 0 步：环境预检（一次查完）
+
+```bash
+python scripts/bb_preflight.py --proxy "<代理URL>"     # 有代理就一起测
+python scripts/bb_preflight.py --window <窗口ID>        # 或用已有窗口里的代理
+python scripts/bb_preflight.py                         # 只查本机
+```
+
+它会把「Python 依赖 / BitBrowser API / 内核 / 代理连通性 / 出口性质」逐项打 PASS-WARN-FAIL，并给结论 READY / NEED_SETUP / BLOCKED。等价于下面两条手工检查：
 
 ```bash
 python scripts/bb_env.py check
+python scripts/bb_core.py status
 ```
 
-必须满足：进程在跑、`127.0.0.1:54345` 可访问、已登录。
+必须满足：进程在跑、`127.0.0.1:54345` 可访问、已登录、内核校验 PASS。
 
 启动 BitBrowser 有个坑：**从 bash / PowerShell 直接启动会静默退出（ExitCode 0）**，必须走 explorer：
 
@@ -90,6 +146,14 @@ python scripts/bb_core.py register 148 148.0.7778.289   # 只登记数据库
 https://<长令牌>.by-us-fmt-5-edge-4.bringyour.com:7125
 socks5h://<长令牌>:x@<主机>:<端口>        # 仅 UR Pro
 ```
+
+拿到后先验一条（不通过就别往下走）：
+
+```bash
+python scripts/bb_preflight.py --proxy "<代理URL>"
+```
+
+> 这台机器拿不到 URnetwork 代理（没账号/没登录/额度用完/出口是机房）时，按上面「⚠️ 动手前必读」里的表格处理：**停下问用户，或换代理，不要硬跑**。
 
 ### 第 3 步：建窗口并绑定代理
 
