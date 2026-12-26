@@ -2,31 +2,55 @@
 # -*- coding: utf-8 -*-
 """
 IP 纯净度 / 风险画像检测（在指纹浏览器窗口内发起，确保走同一条代理出口）
-用法: python bb_ip_purity.py <cdp_http_endpoint>
+
+用法:
+  python bb_ip_purity.py <cdp_http_endpoint>
 
 采集维度:
-  A. 出口 IP + 归属（ipinfo / ip-api）
+  A. 出口 IP + 归属（ipinfo）
   B. 类型标记: 家庭宽带 / 机房(hosting) / 代理(proxy) / 移动网络(mobile)
-  C. 风险评分: proxycheck.io risk / scamalytics fraud score / ipapi.is abuse
-  D. 黑名单: DNSBL (spamhaus / spamcop / barracuda / s5h)
+  C. 风险评分: proxycheck.io / ipapi.is
+  D. 黑名单: DNSBL（本地解析，不经浏览器）
   E. 稳定性: 连续 3 次取出口 IP，看是否漂移
+
+注意：全部走 HTTPS 接口。旧版用 http://ip-api.com（明文），
+      响应可能被出口侧或本地运营商篡改，不能作为判定依据。
 """
-import sys, json, re, socket, time
+import json
+import os
+import re
+import socket
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     from playwright.sync_api import sync_playwright
 except ImportError:
-    print("缺少 playwright"); sys.exit(1)
+    print("缺少 playwright，请先 pip install playwright")
+    sys.exit(1)
+
+DNSBL_ZONES = {
+    "zen.spamhaus.org": "Spamhaus ZEN",
+    "bl.spamcop.net": "SpamCop",
+    "b.barracudacentral.org": "Barracuda",
+    "all.s5h.net": "s5h.net",
+    "dnsbl-1.uceprotect.net": "UCEPROTECT L1",
+}
+
+# Spamhaus PBL：家宽动态段命中属正常，不算黑名单污点
+SPAMHAUS_PBL = {"127.0.0.3", "127.0.0.4", "127.0.0.10", "127.0.0.11"}
 
 
 def js_fetch(page, url, timeout=20000):
-    """在页面上下文里 fetch，绕过 CORS 限制时自动降级为直接导航。"""
+    """在页面上下文里 fetch（自带窗口的代理与 UA），返回解析后的文本。"""
     script = """
     async (url) => {
       try {
         const r = await fetch(url, {cache:'no-store'});
         const t = await r.text();
-        return {ok:true, status:r.status, text:t.slice(0, 6000)};
+        return {ok:true, status:r.status, text:t.slice(0, 8000)};
       } catch(e) { return {ok:false, err:String(e).slice(0,200)}; }
     }"""
     try:
@@ -35,21 +59,41 @@ def js_fetch(page, url, timeout=20000):
         return {"ok": False, "err": str(e)[:200]}
 
 
+def jget(page, url):
+    """fetch + JSON 解析，失败返回 (None, 原因)。"""
+    r = js_fetch(page, url)
+    if not r.get("ok"):
+        return None, r.get("err", "fetch 失败")
+    try:
+        return json.loads(r["text"]), None
+    except json.JSONDecodeError:
+        return None, f"非 JSON: {r['text'][:120]}"
+
+
+def host_json(url, timeout=30):
+    """主机侧直连取 JSON（用于不给 CORS 头的接口，如 proxycheck.io）。
+
+    注意：这里查的是「某个 IP 的归属/风险数据」，不是测出口连通性，
+    所以不需要走浏览器代理。
+    """
+    try:
+        import bb_common as C
+        d, err = C.curl_direct_json(url, timeout=timeout)
+        return d, err
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"[:200]
+
+
 def dnsbl_lookup(ip):
-    """本地做 DNSBL 查询（不依赖浏览器）"""
+    """本地做 DNSBL 查询（不依赖浏览器）。"""
+    if not re.match(r"^\d+\.\d+\.\d+\.\d+$", ip or ""):
+        return {}
     rev = ".".join(reversed(ip.split(".")))
-    zones = {
-        "zen.spamhaus.org": "Spamhaus ZEN",
-        "bl.spamcop.net": "SpamCop",
-        "b.barracudacentral.org": "Barracuda",
-        "all.s5h.net": "s5h.net",
-        "dnsbl-1.uceprotect.net": "UCEPROTECT L1",
-    }
     out = {}
-    for z, name in zones.items():
+    for z, name in DNSBL_ZONES.items():
         try:
             res = socket.gethostbyname(f"{rev}.{z}")
-            out[name] = f"LISTED -> {res}"
+            out[name] = f"LISTED -> {res}" + ("（PBL 家宽段，正常）" if res in SPAMHAUS_PBL else "")
         except socket.gaierror:
             out[name] = "clean"
         except Exception as e:
@@ -58,91 +102,131 @@ def dnsbl_lookup(ip):
 
 
 def main():
-    ep = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:54332"
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 1
+    ep = sys.argv[1].replace("ws://", "http://").replace("wss://", "https://")
+    ep = ep.split("/")[0] if "://" in ep else ep
+    ep = ep.replace("http://", "").replace("https://", "").strip("/")
+
     pw = sync_playwright().start()
-    browser = pw.chromium.connect_over_cdp(f"http://{ep}", timeout=60000)
-    ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-    page = ctx.new_page()
-    page.goto("https://ipinfo.io/json", wait_until="domcontentloaded", timeout=45000)
-
-    print("=" * 62)
-    print(" IP 纯净度 / 风险画像")
-    print("=" * 62)
-
-    # ---- A. 基础归属 ----
-    r = js_fetch(page, "https://ipinfo.io/json")
-    ipinfo = json.loads(r["text"]) if r.get("ok") else {}
-    ip = ipinfo.get("ip", "")
-    print(f"\n[A] 出口 IP: {ip}")
-    print(f"    PTR     : {ipinfo.get('hostname','-')}")
-    print(f"    Org     : {ipinfo.get('org','-')}")
-    print(f"    Geo     : {ipinfo.get('city','-')}, {ipinfo.get('region','-')}, {ipinfo.get('country','-')}")
-    print(f"    Timezone: {ipinfo.get('timezone','-')}")
-
-    # ---- B. 类型标记 ----
-    print("\n[B] 类型标记 (ip-api.com)")
-    r = js_fetch(page, "http://ip-api.com/json/%s?fields=status,message,country,city,isp,org,as,asname,reverse,mobile,proxy,hosting" % ip)
-    if r.get("ok"):
-        try:
-            d = json.loads(r["text"])
-            print(f"    ISP     : {d.get('isp')}")
-            print(f"    ASN     : {d.get('as')}")
-            print(f"    reverse : {d.get('reverse')}")
-            print(f"    mobile  : {d.get('mobile')}   hosting: {d.get('hosting')}   proxy: {d.get('proxy')}")
-            kind = "家庭宽带(住宅)" if not d.get("hosting") and not d.get("proxy") else ("机房/数据中心" if d.get("hosting") else "代理/VPN")
-            print(f"    => 判定 : {kind}")
-        except Exception as e:
-            print("    解析失败", r["text"][:200])
-    else:
-        print("    FAIL", r.get("err"))
-
-    # ---- C. 风险评分 ----
-    print("\n[C] 风险评分")
-    r = js_fetch(page, "https://proxycheck.io/v2/%s?vpn=1&asn=1&risk=1&port=1" % ip)
-    if r.get("ok"):
-        try:
-            d = json.loads(r["text"])
-            node = d.get(ip, {})
-            print(f"    proxycheck: proxy={node.get('proxy')} type={node.get('type')} risk={node.get('risk')} port={node.get('port')}")
-        except Exception:
-            print("    proxycheck raw:", r["text"][:200])
-
-    r = js_fetch(page, "https://api.ipapi.is/?q=%s" % ip)
-    if r.get("ok"):
-        try:
-            d = json.loads(r["text"])
-            print(f"    ipapi.is  : is_datacenter={d.get('is_datacenter')} is_proxy={d.get('is_proxy')} "
-                  f"is_vpn={d.get('is_vpn')} is_tor={d.get('is_tor')} is_abuser={d.get('is_abuser')} "
-                  f"is_crawler={d.get('is_crawler')} abuse_score={d.get('abuse',{}).get('score') if isinstance(d.get('abuse'),dict) else '-'}")
-            print(f"                company={d.get('company',{}).get('name')} asn_type={d.get('asn',{}).get('type')}")
-        except Exception:
-            print("    ipapi.is raw:", r["text"][:200])
-
-    # ---- D. DNSBL ----
-    print("\n[D] 黑名单 (DNSBL)")
-    for k, v in dnsbl_lookup(ip).items():
-        print(f"    {k:18s}: {v}")
-
-    # ---- E. 稳定性 ----
-    print("\n[E] 出口稳定性（3 次采样，间隔 3s）")
-    ips = [ip]
-    for i in range(2):
-        time.sleep(3)
-        r = js_fetch(page, "https://api.ipify.org?format=json")
-        try:
-            ips.append(json.loads(r["text"])["ip"])
-        except Exception:
-            ips.append("?")
-    print("    采样:", " -> ".join(ips))
-    print("    结论:", "出口 IP 稳定（同一出口）" if len(set(ips)) == 1 else "出口 IP 发生漂移")
-
-    page.close()
+    page = None
+    browser = None
     try:
-        browser.close()
-    except Exception:
-        pass
-    pw.stop()
+        browser = pw.chromium.connect_over_cdp(f"http://{ep}", timeout=60000)
+        if not browser.contexts:
+            print("❌ CDP 连上了但没有 browser context，端点可能给错")
+            return 1
+        page = browser.contexts[0].new_page()
+
+        print("=" * 62)
+        print(" IP 纯净度 / 风险画像")
+        print("=" * 62)
+
+        # ---- A. 基础归属 ----
+        ipinfo, err = jget(page, "https://ipinfo.io/json")
+        if not ipinfo:
+            print(f"\n[A] ipinfo 失败: {err}")
+            return 1
+        ip = (ipinfo.get("ip") or "").split(",")[0].strip()
+        print(f"\n[A] 出口 IP: {ip}")
+        print(f"    Org     : {ipinfo.get('org', '-')}")
+        print(f"    Geo     : {ipinfo.get('city', '-')}, {ipinfo.get('region', '-')}, {ipinfo.get('country', '-')}")
+        print(f"    Timezone: {ipinfo.get('timezone', '-')}")
+
+        # ---- B. 类型标记 ----
+        print("\n[B] 类型标记 (ipapi.is)")
+        d, err = jget(page, f"https://api.ipapi.is/?q={ip}")
+        if d and isinstance(d, dict):
+            asn = d.get("asn")
+            # ipapi.is 的 asn 在不同响应形态下可能是 dict，也可能直接是字符串
+            if isinstance(asn, dict):
+                asn_txt = f"{asn.get('asn', '')} {asn.get('org', '')} (type={asn.get('type', '-')})"
+            else:
+                asn_txt = str(asn or "-")
+            print(f"    ASN     : {asn_txt.strip()}")
+            if "docs" in d or d.get("is_datacenter") is None:
+                # 未鉴权调用返回精简版，没有判定字段 —— 不能据此得出「是家宽」的结论
+                print("    ⚠️ 该响应不含 is_datacenter / is_proxy 判定字段（免费精简版）")
+                print("       无法判定机房/代理属性；要看这些标记需 ipapi.is 的 API key。")
+                print("       这里只能给出 ASN 组织名，请结合 bb_preflight.py 的出口性质自行判断。")
+            else:
+                print(f"    datacenter={d.get('is_datacenter')}  proxy={d.get('is_proxy')}  "
+                      f"vpn={d.get('is_vpn')}  tor={d.get('is_tor')}")
+                print(f"    abuser={d.get('is_abuser')}  crawler={d.get('is_crawler')}")
+                if d.get("is_datacenter"):
+                    print("    => 判定 : 机房/数据中心 ❌ 住宅属性不成立")
+                elif d.get("is_proxy") or d.get("is_vpn"):
+                    print("    => 判定 : 被识别为代理/VPN（住宅代理池的共性，风险中等）")
+                else:
+                    print("    => 判定 : 未见机房/代理标记，倾向家宽 ✅")
+        else:
+            print(f"    FAIL {err or '响应格式异常'}")
+
+        # ---- C. 风险评分 ----
+        print("\n[C] 风险评分")
+        # proxycheck.io 不给 CORS 头，浏览器内 fetch 会被拦（Failed to fetch）。
+        # 查的是 IP 归属（不是出口连通性），主机侧直连查即可。
+        d, err = host_json(f"https://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1&port=1")
+        if d and isinstance(d, dict):
+            node = d.get(ip)
+            node = node if isinstance(node, dict) else {}
+            if not node:
+                print(f"    proxycheck: 无该 IP 的记录（status={d.get('status')}）")
+            else:
+                print(f"    proxycheck: proxy={node.get('proxy')} type={node.get('type')} "
+                      f"risk={node.get('risk')} port={node.get('port')}")
+        else:
+            print(f"    proxycheck 失败: {err or '响应格式异常'}")
+
+        d, err = jget(page, f"https://api.ipapi.is/?q={ip}")
+        if d and isinstance(d, dict):
+            abuse = d.get("abuse") if isinstance(d.get("abuse"), dict) else {}
+            comp = d.get("company") if isinstance(d.get("company"), dict) else {}
+            score = abuse.get("score")
+            comp_name = comp.get("name") or d.get("company")
+            if not isinstance(comp_name, str):
+                comp_name = "-"
+            print(f"    ipapi.is  : abuse_score="
+                  f"{score if score is not None else '不可用（精简版无此字段）'}  "
+                  f"company={comp_name}")
+        else:
+            print(f"    ipapi.is 失败: {err or '响应格式异常'}")
+
+        # ---- D. DNSBL ----
+        print("\n[D] 黑名单 (DNSBL，本地解析)")
+        bl = dnsbl_lookup(ip)
+        if not bl:
+            print("    跳过（IP 格式异常）")
+        for k, v in bl.items():
+            print(f"    {k:18s}: {v}")
+
+        # ---- E. 稳定性 ----
+        print("\n[E] 出口稳定性（3 次采样，间隔 3s）")
+        ips = [ip]
+        for _ in range(2):
+            time.sleep(3)
+            d, _e = jget(page, "https://api.ipify.org?format=json")
+            ips.append((d or {}).get("ip", "?"))
+        print("    采样:", " -> ".join(ips))
+        print("    结论:", "出口 IP 稳定（同一出口）" if len(set(ips)) == 1 else "出口 IP 发生漂移")
+        return 0
+    finally:
+        try:
+            if page is not None:
+                page.close()
+        except Exception:
+            pass
+        try:
+            if browser is not None:
+                browser.close()
+        except Exception:
+            pass
+        try:
+            pw.stop()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
