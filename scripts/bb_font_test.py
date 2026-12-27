@@ -14,8 +14,9 @@
 
 用法:
   python bb_font_test.py <cdp_http_endpoint>
-  python bb_font_test.py <cdp_http_endpoint> --allow-source window   # 从窗口内读白名单
   python bb_font_test.py <cdp_http_endpoint> --allow "Arial,Georgia,Tahoma"  # 手动给白名单
+  python bb_font_test.py <cdp_http_endpoint> --allow-source db|builtin      # 指定来源
+                                                    # （window 未实现，会降级到 db 并提示）
 
 白名单来源（按优先级）:
   1. --allow 直接给逗号分隔列表
@@ -125,12 +126,26 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("endpoint", help="CDP HTTP 端点，如 127.0.0.1:63197")
     ap.add_argument("--allow", default="", help="逗号分隔的白名单，覆盖自动读取")
+    ap.add_argument("--allow-source", choices=["db", "window", "builtin"], default="",
+                    help="白名单来源: db=本机 db.sqlite / window=从窗口内读 / builtin=内置保守列表")
     a = ap.parse_args()
 
     # ---- 白名单 ----
     if a.allow:
         allow = {x.strip() for x in a.allow.split(",") if x.strip()}
         src = "--allow 手动指定"
+    elif a.allow_source == "builtin":
+        allow = set(FALLBACK_ALLOW)
+        src = "内置保守列表（--allow-source builtin）"
+    elif a.allow_source == "window":
+        # 窗口内读白名单需要连上 CDP 再执行 JS，代价高且客户端未暴露该数据源；
+        # 这里不假装支持，明确降级到 db 并说明。
+        allow, why = load_allow_from_db()
+        if allow:
+            src = f"本机 db.sqlite（--allow-source window 未实现，已降级；{len(allow)} 项）"
+        else:
+            allow = set(FALLBACK_ALLOW)
+            src = f"内置保守列表（--allow-source window 未实现且 db 读取失败: {why}）"
     else:
         allow, why = load_allow_from_db()
         if allow:
