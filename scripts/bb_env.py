@@ -12,6 +12,7 @@ BitBrowser 指纹浏览器 + 住宅代理 环境配置工具
   python bb_env.py check                                  检查 BitBrowser API 是否可用
   python bb_env.py list                                   列出已有窗口
   python bb_env.py create --proxy "<url>" [--name 名]      新建窗口（含自洽设备指纹）
+  python bb_env.py clone --from <源窗口ID> [--name 名]      克隆已有窗口指纹，换一套新设备标识建新窗
   python bb_env.py lock  --id <窗口ID> [--region ES]       锁定地区指纹（时区/语言/webRTC/字体）
   python bb_env.py update --id <窗口ID> --proxy "<url>"    给已有窗口换代理
   python bb_env.py probe --proxy "<url>"                  直接验证代理出口 IP
@@ -280,6 +281,98 @@ def cmd_lock(a):
     return 0
 
 
+def cmd_clone(a):
+    """克隆已有窗口的完整指纹，换一套新设备标识 + 新噪声种子，POST /browser/add 建新窗。
+
+    设备级字段只有建窗时能写，所以多窗口要独立设备 ID 必须走「模板 + 改标识」。
+    """
+    import random, string
+    try:
+        src = C.window_detail(a.from_id)
+    except Exception as e:
+        C.log(f"❌ 读取源窗口失败: {e}")
+        return 1
+    if not src:
+        C.log(f"❌ 找不到源窗口 {a.from_id}")
+        return 1
+    fp = dict(src.get("browserFingerPrint") or {})
+    for k in ("id", "seq", "browserId", "createdBy", "createdTime"):
+        fp.pop(k, None)
+    if not fp:
+        C.log("❌ 源窗口没有指纹字段，无法克隆")
+        return 1
+
+    rnd = random.Random()
+    def _s(n=8):
+        return "".join(rnd.choice(string.ascii_uppercase + string.digits) for _ in range(n))
+
+    # 全新设备标识（与源窗口不同）
+    fp["computerName"] = "DESKTOP-" + _s(7)
+    fp["macAddr"] = ":".join(f"{rnd.randint(0, 255):02X}" for _ in range(6)).replace(":", "-")
+    fp["hostIP"] = f"192.168.{rnd.randint(1, 20)}.{rnd.randint(2, 250)}"
+    # 全新噪声种子（Canvas/WebGL/Audio/ClientRect 与源窗口不同）
+    fp["canvasValue"] = str(rnd.randint(100000, 999999))
+    fp["audioContextValue"] = str(rnd.randint(10, 99))
+    fp["webGLValue"] = str(rnd.randint(100000, 999999))
+    fp["clientRectNoiseValue"] = rnd.randint(10000, 40000)
+
+    # 可选：套用自洽设备模板 / 覆盖 CPU 内存 / 换地区
+    if a.profile:
+        fp.update(device_fingerprint(a.profile))
+    if a.cpu:
+        fp["hardwareConcurrency"] = str(a.cpu)
+    if a.mem:
+        fp["deviceMemory"] = str(a.mem)
+    if a.region:
+        if a.region not in C.REGIONS:
+            C.log(f"❌ 未知地区 {a.region}，可选: {', '.join(C.REGIONS)}")
+            return 1
+        fp.update(C.region_params(a.region))
+    fp["webRTC"] = str(WEBRTC_SAFE)
+    fp["fontType"] = "1"
+
+    # 代理：默认沿用源窗口；--proxy 可换（如换 UR edge 入口拿不同出口 IP）
+    if a.proxy:
+        info = C.parse_proxy(a.proxy)
+        proxy_url = a.proxy
+    else:
+        info = C.proxy_from_window(src)
+        if not info:
+            C.log("❌ 源窗口没有代理；请用 --proxy 指定")
+            return 1
+        proxy_url = C.proxy_to_url(info)
+
+    payload = {
+        "name": a.name or (str(src.get("name") or "window") + "-copy"),
+        "remark": a.remark or f"clone of {a.from_id[:8]}",
+        "proxyMethod": 2,
+        "proxyType": info["proxyType"],
+        "host": info["host"],
+        "port": info["port"],
+        "proxyUserName": info.get("proxyUserName", ""),
+        "proxyPassword": info.get("proxyPassword", ""),
+        "ipCheckService": src.get("ipCheckService", "DB-IP"),
+        "browserFingerPrint": fp,
+    }
+    try:
+        d = C.bb_call("/browser/add", payload)
+    except Exception as e:
+        C.log(f"❌ 建窗失败: {e}")
+        return 1
+    if not d.get("success"):
+        C.log(f"❌ 建窗失败: {d.get('msg')}")
+        return 1
+    wid = (d.get("data") or {}).get("id", "")
+    C.log(f"✅ 新窗口已创建: {payload['name']}")
+    C.log(f"   窗口ID : {wid}")
+    C.log(f"   代理   : {C.mask_url(proxy_url)}")
+    C.log(f"   设备   : {fp['computerName']} / {fp['macAddr']} / CPU {fp.get('hardwareConcurrency')} 核 / "
+          f"{fp.get('deviceMemory')}GB / {str(fp.get('webGLRender', ''))[:64]}")
+    C.log(f"   种子   : canvas={fp['canvasValue']} audio={fp['audioContextValue']} webgl={fp['webGLValue']}")
+    C.log("   后续   : python bb_env.py detect --id <窗口ID>  然后跑 bb_audit.py / bb_ip_purity.py 验证")
+    return 0
+
+
 def cmd_update(a):
     info = C.parse_proxy(a.proxy)
     payload = {"ids": [a.id], "proxyMethod": 2, "proxyType": info["proxyType"],
@@ -353,6 +446,19 @@ def main():
                    help=f"地区: {', '.join(C.REGIONS)}（留空则按出口 IP 自动推断）")
     c.add_argument("--force", action="store_true", help="出口验证失败时仍建窗")
     c.set_defaults(func=cmd_create)
+
+    cl = sub.add_parser("clone", help="克隆已有窗口指纹，换一套新设备标识建新窗")
+    cl.add_argument("--from", dest="from_id", required=True, help="源窗口ID")
+    cl.add_argument("--name", default="")
+    cl.add_argument("--remark", default="")
+    cl.add_argument("--proxy", default="", help="可选：换一条代理（如换 UR edge 入口）")
+    cl.add_argument("--profile", default="", choices=list(DEVICE_PROFILES),
+                    help="可选：套用自洽设备模板（不传则沿用源窗口硬件参数）")
+    cl.add_argument("--cpu", type=int, default=0, help="可选：CPU 核数覆盖")
+    cl.add_argument("--mem", type=int, default=0, help="可选：内存 GB 覆盖")
+    cl.add_argument("--region", default="",
+                    help=f"可选：地区 {', '.join(C.REGIONS)}（不传则沿用源窗口时区/语言）")
+    cl.set_defaults(func=cmd_clone)
 
     lk = sub.add_parser("lock", help="锁定地区指纹（时区/语言/webRTC/字体）")
     lk.add_argument("--id", required=True)

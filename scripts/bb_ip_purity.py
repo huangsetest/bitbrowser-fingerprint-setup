@@ -9,7 +9,7 @@ IP 纯净度 / 风险画像检测（在指纹浏览器窗口内发起，确保�
 采集维度:
   A. 出口 IP + 归属（ipinfo）
   B. 类型标记: 家庭宽带 / 机房(hosting) / 代理(proxy) / 移动网络(mobile)
-  C. 风险评分: proxycheck.io / ipapi.is
+  C. 风险评分: proxycheck.io / ipapi.is / scamalytics
   D. 黑名单: DNSBL（本地解析，不经浏览器）
   E. 稳定性: 连续 3 次取出口 IP，看是否漂移
 
@@ -147,6 +147,8 @@ def main():
         print(f"    Org     : {ipinfo.get('org', '-')}")
         print(f"    Geo     : {ipinfo.get('city', '-')}, {ipinfo.get('region', '-')}, {ipinfo.get('country', '-')}")
         print(f"    Timezone: {ipinfo.get('timezone', '-')}")
+        print("    ⚠️ ipinfo.io 有 CDN 缓存，偶发显示旧出口 IP；"
+              "与 bb_audit.py 的 ipify 交叉结果不一致时以 ipify 为准")
 
         # ---- B. 类型标记 ----
         print("\n[B] 类型标记 (ipapi.is)")
@@ -206,6 +208,21 @@ def main():
                   f"company={comp_name}")
         else:
             print(f"    ipapi.is 失败: {err or '响应格式异常'}")
+
+        # Scamalytics 欺诈分（页面直读，CORS 不允许 fetch）
+        try:
+            page.goto(f"https://scamalytics.com/ip/{ip}", wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(1800)
+            st = page.evaluate("document.body.innerText") or ""
+            m = re.search(r"Fraud Score:\s*(\d+)", st)
+            risk = re.search(r"(Low|Medium|High)\s*Risk", st, re.I)
+            if m:
+                print(f"    scamalytics: Fraud Score = {m.group(1)}/100 | "
+                      f"风险等级 = {risk.group(0) if risk else '-'}")
+            else:
+                print("    scamalytics: 未取到分数（页面改版或被拦截）")
+        except Exception as e:
+            print(f"    scamalytics 失败: {str(e)[:120]}")
 
         # ---- D. DNSBL ----
         print("\n[D] 黑名单 (DNSBL，本地解析)")

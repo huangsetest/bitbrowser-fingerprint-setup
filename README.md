@@ -70,6 +70,8 @@ python scripts/bb_preflight.py --proxy "<代理URL>"    # 或 --window <窗口ID
 5. `python scripts/bb_env.py lock --id <窗口ID> --region ES` —— 锁时区/语言 + **webRTC=3** + fontType=1，并回读校验
 6. `python scripts/bb_env.py detect --id <窗口ID>` 拿到 CDP 端点，然后
    `python scripts/bb_audit.py "<CDP端点>"` + `python scripts/bb_ip_purity.py "<CDP端点>"`
+7. 多窗口：`python scripts/bb_env.py clone --from <源窗口ID> --name "ES-02" --profile amd-6600 --region ES`
+   —— 克隆模板指纹、换新设备标识与噪声种子（要不同出口 IP 时加 `--proxy "<换 edge 的 URL>"`）
 
 ## 关键实测结论（踩坑精华）
 
@@ -84,6 +86,9 @@ python scripts/bb_preflight.py --proxy "<代理URL>"    # 或 --window <窗口ID
 - Canvas 噪音是**每会话固定种子**：同一窗口内两次渲染必然相同，判断是否伪装必须与**原生 Chromium 基准**比对。
 - `browserFingerPrint.canvas` / `webGL` 字段值 0/1 **不代表伪装开关**（实测 0 和 1 都注入了噪音）。
 - ipapi.is 未鉴权调用返回**精简版**（无 `is_datacenter` 等判定字段），不能据此得出「是家宽」的结论。
+- **换 UR edge 入口 = 换出口 IP**：`<令牌>.by-<地区>-edge-<n>.bringyour.com:<端口>` 中的 `n` 可换；出口按连接粘性分配，同一 edge 给多个窗口可能撞同一 IP，多账号场景必须逐窗复测。
+- **ipinfo.io 有 CDN 缓存**，偶发显示旧出口 IP；交叉验证用 ipify / icanhazip（`bb_audit.py` 已内置）。
+- **跨窗口指纹唯一性**：`toDataURL()` 可能两窗口相同，要用 `getImageData` 像素哈希对比（见 `SKILL.md` 第 4.5 步 JS 片段）。
 - 免费额度：BitBrowser 10 窗口 / 每天打开 50 次 / 每天新建 20 个；URnetwork HTTPS 代理 30 GiB/天（SOCKS5、仅住宅出口需 Pro）。
 
 ## 免责声明

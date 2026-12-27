@@ -82,7 +82,7 @@ scripts/
   bb_common.py     公共模块（API 调用/代理解析/出口探测/地区参数表）—— 其它脚本都依赖它
   bb_preflight.py  环境预检（依赖/BitBrowser/内核/代理连通性+出口性质），★ 别的机器上先跑这个
   bb_core.py       内核修复（下载/解压/布局/登记数据库）★ 新装 BitBrowser 必跑
-  bb_env.py        窗口管理（check/list/create/lock/update/probe/detect）
+  bb_env.py        窗口管理（check/list/create/clone/lock/update/probe/detect）
   bb_audit.py      7 项指纹与 IP 一致性审计（Playwright CDP 接管，出 PASS/FAIL 报告）
   bb_ip_purity.py  IP 纯净度画像（ASN/类型/风险分/DNSBL/出口稳定性）
   bb_font_test.py  字体伪装有效性对照测试
@@ -166,6 +166,21 @@ python scripts/bb_preflight.py --proxy "<代理URL>"
 ```
 
 > 这台机器拿不到 URnetwork 代理（没账号/没登录/额度用完/出口是机房）时，按上面「⚠️ 动手前必读」里的表格处理：**停下问用户，或换代理，不要硬跑**。
+
+#### 换边缘入口（edge）拿不同的出口 IP
+
+URnetwork 托管代理主机名里的 `by-…-edge-<n>` 是边缘入口编号，**同一个令牌换 `n` 就可能换到另一个出口池**（出口按连接粘性分配：短时间关窗/开窗 IP 不变，换 edge 才会变）。
+
+本机实测参考（同一令牌，2026-12-27，仅作原理示例，具体可用编号因账号/地区而异）：
+
+| edge | 结果 |
+|---|---|
+| edge-4 | ✅ 西班牙：Vodafone `47.62.220.103` / DIGI `86.127.235.11`（住宅） |
+| edge-7 | ✅ 西班牙：Hostkey `82.47.41.147`（机房，Scamalytics 0 分）/ Avatel-Nunsys `91.235.49.159`（住宅） |
+| edge-3 | ⚠️ 德国柏林 `45.3.44.50`（地区不符，别拿来配西班牙指纹） |
+| edge-1/2/5/6/8 | ❌ 解析/连接失败 |
+
+多窗口要**不同出口 IP** 时：换 edge 后用 `bb_env.py update --id <窗口ID> --proxy "<新URL>"` 或 `bb_env.py clone --proxy "<新URL>"`，再开窗复测。**同一 edge 给多个窗口可能撞同一个出口 IP**——多账号场景必须确认每个窗口出口不同。
 
 ### 第 3 步：建窗口并绑定代理
 
@@ -286,19 +301,49 @@ python scripts/bb_env.py lock --id <窗口ID> --region ES --winter   # 强制用
 
 > 真机 `totalDiskSpace` 实测值约 `4256555008`（约 406 GB），单位是字节；模板里填的 476943 是 MB 量级口径，若某版本校验单位不同，以 `bb_audit.py` 采集到的值为准再调整。
 
+#### 多窗口 / 批量开环境：用 `clone` 克隆模板
+
+要第二个、第三个窗口（每个账号一套独立设备 ID）时，**不要重新随机**（容易出矛盾组合），而是复制一个已调好的窗口当模板、只换标识与噪声种子：
+
+```bash
+python scripts/bb_env.py clone --from <源窗口ID> --name "ES-02" \
+    --profile amd-6600 --region ES
+python scripts/bb_env.py clone --from <源窗口ID> --name "ES-03" \
+    --cpu 16 --region ES --proxy "https://<令牌>.by-<地区>-edge-<n>.bringyour.com:<端口>"
+```
+
+`clone` 做的事：读源窗口完整 `browserFingerPrint` → 换 `computerName` / `macAddr` / `hostIP` → 换 `canvasValue` / `audioContextValue` / `webGLValue` / `clientRectNoiseValue` 噪声种子 → 可选换 `--profile` / `--cpu` / `--mem` / `--region` / `--proxy` → `POST /browser/add`。
+
+> **噪声种子**：`canvasValue` / `audioContextValue` / `webGLValue` / `clientRectNoiseValue` 决定每个会话的固定噪声，**不同窗口必须不同**（`clone` 已自动换新）。`canvas` / `webGL` / `audioContext` 字段本身不构成伪装开关，见下方踩坑清单。
+>
+> **跨窗口唯一性手工核对**：`bb_audit.py` 只检查单窗口「Canvas 已伪装」，要确认两个窗口指纹不同，用 `getImageData` 像素哈希对比（**别只看 `toDataURL()` 长度**，两个窗口 `toDataURL()` 可能完全一样）：
+>
+> ```js
+> const c=document.createElement('canvas'); c.width=200;c.height=40;
+> const x=c.getContext('2d'); x.textBaseline='top'; x.font='14px Arial';
+> x.fillStyle='#123456'; x.fillText('fp-check',2,2);
+> let h=0x811c9dc5; const d=x.getImageData(0,0,200,40).data;
+> for(let i=0;i<d.length;i++){h^=d[i];h=(h*0x01000193)>>>0;}
+> console.log(h.toString(16));
+> ```
+
 ### 第 4.6 步：IP 纯净度画像
 
 ```bash
 python scripts/bb_ip_purity.py "127.0.0.1:<CDP端口>"
 ```
 
-在浏览器窗口内发起，确保走同一条代理出口。看四项：归属/ASN（是否住宅 ISP）、类型标记（hosting/proxy）、风险评分（proxycheck / ipapi.is）、DNSBL。
+在浏览器窗口内发起，确保走同一条代理出口。看四项：归属/ASN（是否住宅 ISP）、类型标记（hosting/proxy）、风险评分（proxycheck / ipapi.is / **Scamalytics 欺诈分**）、DNSBL。
 
 > 全部走 **HTTPS** 接口。旧版用 `http://ip-api.com`（明文），响应可能被出口侧或本地运营商篡改，已移除。
 > Spamhaus 命中 `127.0.0.3`/`127.0.0.4` 属 PBL（家宽动态段），脚本会标注「正常」，不算污点。
 > ipapi.is 未鉴权调用返回**精简版**（无 `is_datacenter` 等判定字段），脚本会明确提示「字段不可用」而不是报假结论。
+> **ipinfo.io 有 CDN 缓存**，偶发显示旧出口 IP；与 `bb_audit.py` 的 ipify 交叉结果不一致时以 ipify 为准。
 
-实测参考（URnetwork 免费档西班牙出口 `2.139.240.72`）：AS3352 Telefonica 家宽、proxycheck 风险分 1/100、`is_proxy = true`（被识别为住宅代理池 IP，这是住宅代理的共性）、Spamhaus 命中 127.0.0.3 属 PBL（家宽动态段，正常）。
+实测参考（URnetwork 免费档西班牙出口）：
+- `2.139.240.72`：AS3352 Telefonica 家宽、proxycheck 风险分 1/100、`is_proxy = true`（住宅代理池共性）、Spamhaus 127.0.0.3 属 PBL
+- `47.62.220.103`：AS12430 Vodafone 家宽；`86.127.235.11`：AS57269 DIGI 家宽
+- `82.47.41.147`：AS57043 Hostkey B.V. 机房，但 **Scamalytics 0/100 Low Risk** —— 机房 IP 也可能有很低的欺诈分，按「纯正度」而非「是否住宅」判断时要看风险分
 
 ### 第 5 步：审计（必做）
 
@@ -369,6 +414,9 @@ python scripts/bb_env.py detect --id <窗口ID>        # 顺便打印 CDP 端点
 | proxycheck 在页面内 `Failed to fetch` | 该接口不给 CORS 头 | 改为主机侧 curl 直连查询（查的是 IP 归属数据，不是测出口连通性） |
 | `document.fonts.check` 全 True | 名单外字体也被判「可用」 | 该通道在伪装环境下**无判别力**，只作为附注，结论以宽度法为准 |
 | 内核版本与 UA 不一致 | 内核 148 / UA 写 147 | 正常现象，指纹 `version` 独立于内核 |
+| 多窗口撞出口 IP | 两个窗口出口都是同一个 IP | 出口按连接粘性分配；换 edge 入口（`bb_env.py update --proxy`）或等出口轮换，开窗前必复测 |
+| ipinfo.io 显示旧 IP | ipinfo 说 A，ipify 说 B | ipinfo 有 CDN 缓存；以 ipify / icanhazip 交叉结果为准 |
+| 两窗口 `toDataURL()` 相同 | 以为指纹没独立 | 用 `getImageData` 像素哈希对比（见第 4.5 步 JS 片段） |
 
 ## 免费额度现实预期
 
