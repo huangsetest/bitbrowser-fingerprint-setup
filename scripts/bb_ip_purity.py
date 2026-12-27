@@ -16,6 +16,7 @@ IP 纯净度 / 风险画像检测（在指纹浏览器窗口内发起，确保�
 注意：全部走 HTTPS 接口。旧版用 http://ip-api.com（明文），
       响应可能被出口侧或本地运营商篡改，不能作为判定依据。
 """
+import argparse
 import json
 import os
 import re
@@ -102,10 +103,16 @@ def dnsbl_lookup(ip):
 
 
 def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
+    ap = argparse.ArgumentParser(
+        description="IP 纯净度 / 风险画像检测（在 BitBrowser 窗口内发起，确保走同一条代理出口）")
+    ap.add_argument("endpoint", nargs="?",
+                    help="CDP HTTP 端点，如 127.0.0.1:63197（来自 /browser/open 的 data.http）")
+    a = ap.parse_args()
+    if not a.endpoint:
+        ap.print_help()
         return 1
-    ep = sys.argv[1].replace("ws://", "http://").replace("wss://", "https://")
+
+    ep = a.endpoint.replace("ws://", "http://").replace("wss://", "https://")
     ep = ep.split("/")[0] if "://" in ep else ep
     ep = ep.replace("http://", "").replace("https://", "").strip("/")
 
@@ -118,6 +125,13 @@ def main():
             print("❌ CDP 连上了但没有 browser context，端点可能给错")
             return 1
         page = browser.contexts[0].new_page()
+        # 必须先落到一个真实 https 页面：about:blank 的 origin 是 opaque，
+        # 跨域 fetch 会被拦（Chrome 对 opaque origin 的 CORS 处理更严），
+        # 下面所有 jget() 都会失败。ipinfo.io 本身就是第一个要查的接口，用它当落脚页。
+        try:
+            page.goto("https://ipinfo.io/json", wait_until="domcontentloaded", timeout=45000)
+        except Exception as e:
+            print(f"⚠️ 落脚页加载失败（{str(e)[:120]}），继续尝试直接 fetch")
 
         print("=" * 62)
         print(" IP 纯净度 / 风险画像")
