@@ -28,7 +28,8 @@ python scripts/bb_preflight.py --proxy "<代理URL>"       # 测指定代理
 
 退出码：`0=READY` 可继续 / `1=NEED_SETUP` 先修 FAIL 或关键 WARN / `2=BLOCKED` **拿不到可用代理，必须停下问用户**。
 
-「关键 WARN」= `出口性质`（疑似机房 IP）与 `Chrome 内核`（内核未就绪）—— 这两项能跑但结论不可信，所以不给 READY。其余 WARN（如缺 playwright）不阻止 READY。
+「关键 WARN」= `出口性质`（疑似机房 IP）与 `Chrome 内核`（内核未就绪）—— 这两项能跑但结论不可信，所以不给 READY。其余 WARN 不阻止 READY。
+> 注：`playwright` 缺失属于 FAIL 而非 WARN —— 第 5 步审计是必做项，没它跑不了。
 
 ### 代理 URL 从哪来（按顺序试）
 
@@ -152,9 +153,11 @@ python scripts/bb_core.py register 148 148.0.7778.289   # 只登记数据库
 在 `ur.io` 创建 hosted proxy 后拿到形如：
 
 ```
-https://<长令牌>.by-us-fmt-5-edge-4.bringyour.com:7125
+https://<长令牌>.by-<地区>-edge-<n>.bringyour.com:<端口>
 socks5h://<长令牌>:x@<主机>:<端口>        # 仅 UR Pro
 ```
+
+（`by-<地区>-edge-<n>` 的具体值由 URnetwork 分配给你，每次创建可能不同，以 ur.io 页面显示为准。）
 
 拿到后先验一条（不通过就别往下走）：
 
@@ -169,11 +172,13 @@ python scripts/bb_preflight.py --proxy "<代理URL>"
 ```bash
 python scripts/bb_env.py create \
     --name "UR-Residential-ES" \
-    --proxy "https://<令牌>.by-us-fmt-5-edge-4.bringyour.com:7125" \
+    --proxy "https://<令牌>.by-<地区>-edge-<n>.bringyour.com:<端口>" \
     --core 148 \
     --profile nvidia-3050 \
     --region ES
 ```
+
+> 主机名里的 `by-<地区>-edge-<n>` 由 URnetwork 分配，**每个人、每个地区都不一样**，不要照抄本文示例中的具体值；以你从 `ur.io/app/proxies` 复制到的 URL 为准。
 
 参数说明：
 
@@ -319,7 +324,11 @@ python scripts/bb_env.py detect --id <窗口ID>        # 顺便打印 CDP 端点
 | 6 | Audio 指纹存在 | 采集成功且值非空 |
 | 7 | `navigator.webdriver` 为假 | — |
 
-拿不到对照数据时记 **SKIP**（不计入分母），不会记成 PASS。
+拿不到对照数据时记 **SKIP**（不计入分母，也不记成 PASS）。
+
+> ⚠️ **计数口径**：脚本打印的 `x/y PASS` 里 **y 是「能判定的项数」**（SKIP 已被排除）。
+> 所以 `6/6 PASS` **不等于**环境干净 —— 有 SKIP 说明有一项根本没验证过。
+> 交付结论的唯一判据见文末「验收标准」：必须 **7 项全部 PASS、零 SKIP**。
 
 > 第 1 项需要访问 ipinfo，离线/无网环境加 `--no-local` 跳过该项对照（会记 SKIP）。
 
@@ -380,4 +389,13 @@ python scripts/bb_env.py detect --id <窗口ID>        # 顺便打印 CDP 端点
 [PASS] navigator.webdriver 为假
 ```
 
-7/7 才算环境干净。**任何一项 FAIL 或 SKIP，都不能在交付说明里写「环境已伪装干净」。**
+**判定标准：7 项全部 PASS 且零 SKIP，才算环境干净。**
+
+| 脚本输出 | 能否声称「环境已伪装干净」 |
+|---|---|
+| `7/7 PASS`，无 SKIP | ✅ 可以 |
+| `6/6 PASS`（有 1 项 SKIP） | ❌ 不可以 —— 那一项没验证 |
+| 任何一项 FAIL | ❌ 不可以 |
+| 有 SKIP 且有 FAIL | ❌ 不可以 |
+
+**任何 FAIL 或 SKIP，都不能在交付说明里写「环境已伪装干净」**，必须写明哪一项没通过/没验证。
