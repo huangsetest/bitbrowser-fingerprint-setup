@@ -93,13 +93,18 @@ def main():
         rows.append({"level": level, "item": item, "detail": detail, "hint": hint})
 
     # ---------- 1. Python 依赖 ----------
-    for mod, need, blocker in (("playwright", "审计/字体测试需要", True),
+    # blocker=True 的依赖缺失时记 FAIL（第 5 步审计是必做项，没有 playwright 就跑不了）；
+    # 非 blocker 记 WARN（不影响主流程）。
+    for mod, need, blocker in (("playwright", "审计/字体测试/IP纯净度需要", True),
                                ("py7zr", "内核下载解压需要", False)):
         if has(mod):
             add("PASS", f"python 模块 {mod}", "已安装")
+        elif blocker:
+            add("FAIL", f"python 模块 {mod}", "未安装（第 5 步审计无法执行）",
+                f"pip install {mod}   # {need}")
         else:
-            add("WARN", f"python 模块 {mod}", "未安装",
-                f"pip install {mod}   # {need}" + ("（不做审计可忽略）" if not blocker else ""))
+            add("WARN", f"python 模块 {mod}", "未安装（只在修内核时需要）",
+                f"pip install {mod}   # {need}")
 
     # ---------- 2. curl ----------
     try:
