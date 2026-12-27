@@ -3,3 +3,13 @@ __pycache__/
 # 技能包由目录直接安装，不要提交打包产物（避免与源码双份维护、装出重复副本）
 bitbrowser-fingerprint-setup.zip
 *.zip
+
+# ⚠️ 本 skill 全流程都在处理「带令牌的代理 URL」，落盘产物可能含住宅代理令牌。
+# 这些一律不进仓库，防止令牌泄露到公开提交历史（删了文件也还留在 commit 里）。
+*.log
+.env
+.env.*
+proxy*.txt
+proxy*.json
+proxy*.md
+出口*.txt
